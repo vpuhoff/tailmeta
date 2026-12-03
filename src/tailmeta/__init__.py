@@ -1,6 +1,7 @@
 """Version metadata in file trailers, with optional Ed25519 signatures."""
 from ._core import (
     DEFAULT_FORMAT,
+    DEFAULT_MAX_DEPTH,
     FORMAT_VERSIONS,
     UnsupportedFormatError,
     executable_path,
@@ -16,6 +17,7 @@ from ._http import read_metadata_url
 from ._version import __version__
 __all__ = [
     "DEFAULT_FORMAT",
+    "DEFAULT_MAX_DEPTH",
     "FORMAT_VERSIONS",
     "UnsupportedFormatError",
     "executable_path",

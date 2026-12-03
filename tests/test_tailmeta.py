@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 import io
 
-from tailmeta import _core
+from tailmeta import DEFAULT_MAX_DEPTH, _core
 from tailmeta._core import encode_signatures
 from tailmeta._core import FOOTER_V2, MAGIC_VERSIONED, MAX_METADATA, encode_footer, encode_metadata, read_metadata, stamp
 
@@ -53,16 +53,37 @@ class TailTests(unittest.TestCase):
                 stamp(self.path, metadata)
             self.assertEqual(self.path.read_bytes(), self.base)
 
-    def test_deeply_nested_json_is_value_error(self):
-        data = b'{"version":"1","x":' + b'[' * 200000 + b']' * 200000 + b'}'
-        self.path.write_bytes(self.base + data + encode_footer(data, 2))
-        with self.assertRaisesRegex(ValueError, 'invalid metadata JSON'):
-            read_metadata(self.path)
-        nested = []
-        for _ in range(200000):
+    def test_metadata_depth_default_and_override(self):
+        leaf = 'quotes " and brackets [[]] {} ' + chr(92)
+        nested = [leaf]
+        for _ in range(DEFAULT_MAX_DEPTH - 2):
             nested = [nested]
+        metadata = {'version': '1', 'extra': nested}
+        stamp(self.path, metadata)
+        self.assertEqual(read_metadata(self.path), metadata)
+        metadata['extra'] = [nested]
+        previous = self.path.read_bytes()
         with self.assertRaisesRegex(ValueError, 'nested too deeply'):
-            stamp(self.path, {'version': '1', 'x': nested})
+            stamp(self.path, metadata)
+        self.assertEqual(self.path.read_bytes(), previous)
+        stamp(self.path, metadata, max_depth=DEFAULT_MAX_DEPTH + 1)
+        with self.assertRaisesRegex(ValueError, 'invalid metadata JSON: .*nested too deeply'):
+            read_metadata(self.path)
+        self.assertEqual(read_metadata(self.path, max_depth=DEFAULT_MAX_DEPTH + 1), metadata)
+        self.assertEqual(_core.inspect(self.path)['status'], 'invalid')
+        self.assertEqual(_core.inspect(self.path, max_depth=DEFAULT_MAX_DEPTH + 1)['status'], 'valid')
+
+    def test_metadata_depth_types_and_cycles(self):
+        for limit in (0, -1, True, 2.5, None):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, 'positive integer'):
+                stamp(self.path, {'version': '1'}, max_depth=limit)
+        shared = []
+        stamp(self.path, {'version': '1', 'a': shared, 'b': shared}, max_depth=2)
+        shared.append(shared)
+        with self.assertRaisesRegex(ValueError, 'Circular reference'):
+            stamp(self.path, {'version': '1', 'a': shared}, max_depth=10)
+        with self.assertRaisesRegex(ValueError, 'nested too deeply'):
+            stamp(self.path, {'version': '1', 'a': ([],)}, max_depth=2)
 
     def test_unsafe_version_characters_are_rejected(self):
         for version in ('1.0\n', '1\x1b]0;x\x07', '1\x9b31m', '1\u202e', '1\u2028', '1\x00', '1\U000e0001'):
@@ -117,6 +138,13 @@ class SignedTailTests(TailTests):
         self.private = Path(self.directory.name) / 'private.pem'
         self.public = Path(self.directory.name) / 'public.pem'
         generate_keys(self.private, self.public)
+
+    def test_verify_metadata_depth(self):
+        metadata = {'version': '1', 'extra': [[]]}
+        stamp(self.path, metadata, self.private, max_depth=3)
+        with self.assertRaisesRegex(ValueError, 'nested too deeply'):
+            _core.verify(self.path, self.public, max_depth=2)
+        self.assertEqual(_core.verify(self.path, self.public, max_depth=3)['extra'], [[]])
 
     def test_signed_replace(self):
         from tailmeta._core import verify
