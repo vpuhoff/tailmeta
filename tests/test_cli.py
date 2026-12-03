@@ -104,8 +104,7 @@ class CLITests(unittest.TestCase):
                 ('[1]', 'JSON object'),
                 ('{"version": "1", "version": "2"}', 'duplicate key'),
                 ('{oops', 'not valid JSON'),
-                # Python <= 3.13 fails while parsing the file, 3.14+ while encoding.
-                ('{"version": "1", "x": ' + '[' * 100000 + ']' * 100000 + '}', 'nested too deeply'),
+                ('{"version": "1", "x": ' + '[' * 64 + ']' * 64 + '}', 'nested too deeply'),
                 (' ' * (1024 * 1024 + 1), 'exceeds 1 MiB'),
                 ('{"channel": "x"}', 'nonempty string version'),
             ):
@@ -115,6 +114,27 @@ class CLITests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
             source.write_bytes(b'\xff')
             self.assertIn('UTF-8', run('stamp', path, '--metadata', source).stderr)
+
+    def test_max_depth_option(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'app.bin'
+            path.write_bytes(b'data')
+            metadata = '{"version":"1","extra":[[]]}'
+            result = self._run(directory, 'stamp', path, '--metadata', '-', '--max-depth', '2', input=metadata)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('nested too deeply', result.stderr)
+            self.assertEqual(path.read_bytes(), b'data')
+            result = self._run(directory, 'stamp', path, '--metadata', '-', '--max-depth', '3', input=metadata)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for command in ('read', 'inspect'):
+                result = self._run(directory, command, path, '--max-depth', '2')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('nested too deeply', result.stdout + result.stderr)
+                result = self._run(directory, command, path, '--max-depth', '3')
+                self.assertEqual(result.returncode, 0, result.stderr)
+            result = self._run(directory, 'read', path, '--max-depth', '0')
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('positive integer', result.stderr)
 
     def test_read_url(self):
         from test_http import Handler, trailer
@@ -129,6 +149,12 @@ class CLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = self._run(directory, 'read', url, '--version-only', '--timeout', '5')
             self.assertEqual((result.returncode, result.stdout.strip()), (0, '7.1'), result.stderr)
+            server.body = trailer({'version': '7.1', 'extra': [[]]}, size=100)
+            result = self._run(directory, 'read', url, '--max-depth', '2')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('nested too deeply', result.stderr)
+            result = self._run(directory, 'read', url, '--max-depth', '3')
+            self.assertEqual(result.returncode, 0, result.stderr)
             server.body = b'no trailer'
             self.assertEqual(self._run(directory, 'read', url).returncode, 1)
 
