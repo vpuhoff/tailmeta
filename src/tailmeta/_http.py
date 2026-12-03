@@ -5,7 +5,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from ._core import _read
+from ._core import DEFAULT_MAX_DEPTH, _read, _validate_max_depth
 
 TAIL_BLOCK = 64 * 1024
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)\Z")
@@ -113,11 +113,12 @@ class RangeReader:
         return chunk
 
 
-def read_metadata_url(url, timeout=30):
+def read_metadata_url(url, timeout=30, *, max_depth=DEFAULT_MAX_DEPTH):
     """Прочитать недоверенные метаданные удалённого файла через HTTP Range.
 
     Сервер обязан поддерживать Range (ответ 206); иначе ValueError, без
     загрузки всего файла. Сетевые ошибки поднимаются как OSError.
     """
     from . import __version__
-    return _read(RangeReader(url, timeout, f"tailmeta/{__version__}"))[0]
+    _validate_max_depth(max_depth)
+    return _read(RangeReader(url, timeout, f"tailmeta/{__version__}"), max_depth)[0]
