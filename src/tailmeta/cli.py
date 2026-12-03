@@ -3,7 +3,11 @@ import argparse
 import json
 import sys
 from . import __version__
-from ._core import DEFAULT_FORMAT, FORMAT_VERSIONS, MAX_METADATA, generate_keys, inspect, is_unsafe_char, read_metadata, stamp, strip, verify
+from ._core import (
+    DEFAULT_FORMAT, DEFAULT_MAX_DEPTH, FORMAT_VERSIONS, MAX_METADATA,
+    _check_json_depth, _validate_max_depth,
+    generate_keys, inspect, is_unsafe_char, read_metadata, stamp, strip, verify,
+)
 from ._http import read_metadata_url
 
 
@@ -35,7 +39,7 @@ def _reject_duplicates(pairs):
     return result
 
 
-def load_metadata_file(path):
+def load_metadata_file(path, max_depth=DEFAULT_MAX_DEPTH):
     """Прочитать JSON-объект из файла или из stdin ("-")."""
     if path == "-":
         data = sys.stdin.buffer.read(MAX_METADATA + 1)
@@ -45,7 +49,9 @@ def load_metadata_file(path):
     if len(data) > MAX_METADATA:
         raise ValueError("metadata file exceeds 1 MiB")
     try:
-        value = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_reject_duplicates)
+        text = data.decode("utf-8-sig")
+        _check_json_depth(text, max_depth)
+        value = json.loads(text, object_pairs_hook=_reject_duplicates)
     except UnicodeError as exc:
         raise ValueError("metadata file is not valid UTF-8") from exc
     except RecursionError as exc:
@@ -121,29 +127,37 @@ def main():
     analyzer.add_argument("path")
     analyzer.add_argument("--json", action="store_true", help="print the report as JSON")
     analyzer.add_argument("--no-hash", action="store_true", help="skip hashing the file content")
+    for command in (writer, checker, reader, analyzer):
+        command.add_argument("--max-depth", type=int, default=DEFAULT_MAX_DEPTH,
+                             help=f"maximum metadata nesting depth (default: {DEFAULT_MAX_DEPTH})")
     args = parser.parse_args()
+    if hasattr(args, "max_depth"):
+        try:
+            _validate_max_depth(args.max_depth)
+        except ValueError:
+            parser.error("--max-depth must be a positive integer")
     try:
         if args.command == "stamp":
-            metadata = load_metadata_file(args.metadata) if args.metadata is not None else {}
+            metadata = load_metadata_file(args.metadata, args.max_depth) if args.metadata is not None else {}
             metadata.update({key: getattr(args, key) for key in ("version", "commit", "channel") if getattr(args, key) is not None})
-            stamp(args.path, metadata, args.private_key, args.format)
+            stamp(args.path, metadata, args.private_key, args.format, max_depth=args.max_depth)
         elif args.command == "verify":
-            print(dump_json(verify(args.path, args.public_key)))
+            print(dump_json(verify(args.path, args.public_key, max_depth=args.max_depth)))
         elif args.command == "keygen":
             generate_keys(args.private_key, args.public_key)
         elif args.command == "strip":
             if not strip(args.path):
                 print("metadata not found, file unchanged", file=sys.stderr)
         elif args.command == "inspect":
-            report = inspect(args.path, compute_hash=not args.no_hash)
+            report = inspect(args.path, compute_hash=not args.no_hash, max_depth=args.max_depth)
             print(dump_json(report) if args.json else format_report(report))
             if report["status"] != "valid":
                 parser.exit(1)
         else:
             if args.path.startswith(("http://", "https://")):
-                metadata = read_metadata_url(args.path, args.timeout)
+                metadata = read_metadata_url(args.path, args.timeout, max_depth=args.max_depth)
             else:
-                metadata = read_metadata(args.path)
+                metadata = read_metadata(args.path, max_depth=args.max_depth)
             if metadata is None:
                 parser.exit(1, "metadata not found\n")
             print(metadata["version"] if args.version_only else dump_json(metadata))

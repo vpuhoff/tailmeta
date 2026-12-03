@@ -63,6 +63,12 @@ and verification errors also produce exit code 1.
 uses it as the metadata. `--version`, `--commit` and `--channel` override the
 fields of the same name, and `--version` may be omitted when the file provides
 it. The file must be UTF-8 JSON of at most 1 MiB without duplicate keys.
+
+Metadata can contain up to 64 nested JSON objects or arrays by default,
+counting the root object as level 1. Use `--max-depth N` with `stamp`, `read`
+(including URLs), `inspect`, or `verify` to use a different positive limit.
+When increasing the write limit, configure readers and verifiers accordingly.
+The size limit and Python's own parser and encoder limits still apply.
 `stamp` always writes trailer format v3 (`--format 3` is accepted for
 explicitness) and replaces a v2 trailer with a v3 one. A file with a retired
 v1 trailer is refused (see below).
@@ -99,6 +105,10 @@ Behind a CDN or load balancer whose nodes report different ETags for the same
 file, reads that need a second request fail rather than risk mixing versions.
 
 ## Python API
+
+`stamp`, `read_metadata`, `read_metadata_url`, `inspect`, and `verify` accept
+`max_depth` as a keyword-only argument. It defaults to `DEFAULT_MAX_DEPTH`
+(64). This is a library policy, not a change to the trailer format.
 
 ```python
 from tailmeta import read_metadata, stamp

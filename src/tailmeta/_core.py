@@ -17,6 +17,7 @@ UnsupportedFormatError, как для неизвестной версии.
 стабильны для всех будущих версий: читатель всегда может узнать версию
 формата и отказаться от неизвестной, а не принять её за отсутствие трейлера.
 """
+import builtins
 import hashlib
 import json
 import os
@@ -41,6 +42,8 @@ FORMAT_VERSIONS = (3,)
 READABLE_FORMATS = (2, 3)
 DEFAULT_FORMAT = 3
 MAX_METADATA = 1024 * 1024
+DEFAULT_MAX_DEPTH = 64
+_JSON_OBJECT_TYPES = (dict, getattr(builtins, "frozendict", dict))
 MAX_SIGNATURES = 64 * 1024
 # Реестр алгоритмов подписи v3 (SPEC.md). Идентификатор задаёт и схему подписи,
 # и хеш содержимого; значения не переиспользуются.
@@ -61,11 +64,75 @@ def is_unsafe_char(char):
     return unicodedata.category(char) in UNSAFE_CATEGORIES
 
 
-def encode_metadata(metadata):
+class _MetadataDepthError(ValueError):
+    pass
+
+
+def _validate_max_depth(max_depth):
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError("max_depth must be a positive integer")
+
+
+def _check_json_depth(text, max_depth):
+    # JSON syntax is checked by json.loads. Count containers only outside strings.
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise _MetadataDepthError(f"metadata is nested too deeply (max depth: {max_depth})")
+        elif char in "]}":
+            depth -= 1
+
+
+def _check_value_depth(value, max_depth):
+    # Iterative DFS: memory is proportional to depth, not object width.
+    active = set()
+    stack = []
+    while True:
+        if isinstance(value, _JSON_OBJECT_TYPES):
+            children = iter(value.values())
+        elif isinstance(value, (list, tuple)):
+            children = iter(value)
+        else:
+            children = None
+        if children is not None:
+            ident = id(value)
+            if ident in active:
+                raise ValueError("Circular reference detected")
+            if len(stack) >= max_depth:
+                raise _MetadataDepthError(f"metadata is nested too deeply (max depth: {max_depth})")
+            active.add(ident)
+            stack.append((ident, children))
+        while stack:
+            ident, children = stack[-1]
+            try:
+                value = next(children)
+                break
+            except StopIteration:
+                active.remove(ident)
+                stack.pop()
+        else:
+            return
+
+
+def encode_metadata(metadata, *, max_depth=DEFAULT_MAX_DEPTH):
+    _validate_max_depth(max_depth)
     if not isinstance(metadata, dict) or not isinstance(metadata.get("version"), str) or not metadata["version"].strip():
         raise ValueError("metadata must contain a nonempty string version")
     if any(map(is_unsafe_char, metadata["version"])):
         raise ValueError("version must not contain control or formatting characters")
+    _check_value_depth(metadata, max_depth)
     try:
         data = json.dumps(metadata, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     except RecursionError as exc:
@@ -180,18 +247,22 @@ def _unique_keys(pairs):
     return result
 
 
-def _decode(raw):
+def _decode(raw, max_depth):
     try:
-        metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        text = raw.decode("utf-8")
+        _check_json_depth(text, max_depth)
+        metadata = json.loads(text, object_pairs_hook=_unique_keys)
         if not isinstance(metadata, dict):
             raise ValueError("metadata must be a JSON object")
-        canonical = encode_metadata(metadata) == raw
+        canonical = encode_metadata(metadata, max_depth=max_depth) == raw
+    except _MetadataDepthError as exc:
+        raise ValueError(f"invalid metadata JSON: {exc}") from exc
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise ValueError("invalid metadata JSON") from exc
     return metadata, canonical
 
 
-def _read(stream):
+def _read(stream, max_depth=DEFAULT_MAX_DEPTH):
     """Вернуть (metadata, trailer): metadata None, если трейлера нет.
 
     trailer всегда содержит start (конец исходного содержимого) и format_version
@@ -200,7 +271,7 @@ def _read(stream):
     trailer = _parse(stream)
     if trailer is None:
         return None, {"start": stream.seek(0, os.SEEK_END), "format_version": None}
-    metadata, trailer["canonical"] = _decode(trailer["raw"])
+    metadata, trailer["canonical"] = _decode(trailer["raw"], max_depth)
     return metadata, trailer
 
 
@@ -227,15 +298,16 @@ def executable_path():
     raise TypeError("path is required when not running as a compiled Nuitka or frozen application")
 
 
-def read_metadata(path=None):
+def read_metadata(path=None, *, max_depth=DEFAULT_MAX_DEPTH):
     """Прочитать недоверенные данные без проверки подписи.
 
     Без path читается собственный бинарник приложения (см. executable_path).
     """
     if path is None:
         path = executable_path()
+    _validate_max_depth(max_depth)
     with open(path, "rb") as stream:
-        return _read(stream)[0]
+        return _read(stream, max_depth)[0]
 
 
 def _hash_prefix(stream, size, error):
@@ -251,12 +323,13 @@ def _hash_prefix(stream, size, error):
     return digest.hexdigest()
 
 
-def inspect(path, compute_hash=True):
+def inspect(path, compute_hash=True, *, max_depth=DEFAULT_MAX_DEPTH):
     """Подробно описать трейлер, не бросая исключений на повреждённых данных.
 
     status: "absent", "valid", "invalid" или "unsupported". Метаданные не
     проверяются на подлинность: совпадение sha256 означает только целостность.
     """
+    _validate_max_depth(max_depth)
     report = {"path": str(path), "status": "absent"}
     with open(path, "rb") as stream:
         try:
@@ -265,7 +338,7 @@ def inspect(path, compute_hash=True):
                 report["content_size"] = report["file_size"]
             else:
                 report["status"] = "valid"
-                metadata, canonical = _decode(trailer["raw"])
+                metadata, canonical = _decode(trailer["raw"], max_depth)
                 signed = bool(trailer["signatures"]) if trailer["format_version"] == 3 else "signature" in metadata
                 report.update(
                     canonical=canonical,
@@ -340,7 +413,7 @@ def _verify_v3(stream, key, exceptions, metadata, trailer):
     return dict(metadata, sha256=digest)
 
 
-def verify(path=None, public_key=None):
+def verify(path=None, public_key=None, *, max_depth=DEFAULT_MAX_DEPTH):
     """Проверить подпись метаданных и SHA-256 исходной части файла.
 
     Возвращает проверенные поля и sha256 содержимого (без signature).
@@ -350,10 +423,11 @@ def verify(path=None, public_key=None):
         raise TypeError("verify() requires public_key")
     if path is None:
         path = executable_path()
+    _validate_max_depth(max_depth)
     exceptions, _, _ = _crypto()
     key = load_key(public_key)
     with open(path, "rb") as stream:
-        metadata, trailer = _read(stream)
+        metadata, trailer = _read(stream, max_depth)
         if metadata is None:
             raise ValueError("signed metadata required")
         if trailer["format_version"] != 3:
@@ -399,12 +473,12 @@ def _rewrite(path, make_tail):
             temporary.unlink(missing_ok=True)
 
 
-def stamp(path, metadata, private_key=None, format_version=None):
+def stamp(path, metadata, private_key=None, format_version=None, *, max_depth=DEFAULT_MAX_DEPTH):
     """Заменить существующий трейлер.
 
     format_version=None означает DEFAULT_FORMAT.
     """
-    data = encode_metadata(metadata)
+    data = encode_metadata(metadata, max_depth=max_depth)
     if "sha256" in metadata or "signature" in metadata:
         raise ValueError("sha256 and signature are generated fields")
     if format_version is not None and format_version not in FORMAT_VERSIONS:
